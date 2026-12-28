@@ -1,11 +1,118 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Street Smart</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Turn warning</title>
+<style>
+:root{color-scheme:light dark;--bg:#f2f4f3;--ink:#14212b;--sign:#c8102e}
+@media(prefers-color-scheme:dark){:root{--bg:#10171d;--ink:#eef2f3;--sign:#ff4d5e}}
+body{font:18px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:0 auto;padding:20px;max-width:420px;text-align:center}
+#sign{width:180px;height:180px;margin:20px auto;border:18px solid var(--sign);border-radius:50%;display:grid;place-items:center;font-size:90px;position:relative;opacity:.2}
+#sign::after{content:"";position:absolute;width:100%;height:16px;background:var(--sign);transform:rotate(45deg)}
+#sign.on{opacity:1}
+button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;border:2px solid var(--ink);background:none;color:var(--ink)}
+#start{background:var(--ink);color:var(--bg)}
+</style>
 </head>
 <body>
-  <h1>Street Smart</h1>
+<div id="sign" aria-hidden="true">↰</div>
+<p id="status" role="status">Loading turns…</p>
+<button id="start" disabled>Start driving</button>
+<button id="test">Test the voice</button>
+<p><small>Map data © OpenStreetMap contributors. Can be wrong or missing turns. Always follow posted signs.</small></p>
+<script>
+const $=id=>document.getElementById(id);
+const QUERY=`[out:json][timeout:60];
+rel(around:5000,39.6837,-75.7497)[type=restriction][restriction~"^(no_left_turn|only_right_turn|only_straight_on)$"]->.r;
+.r out body; way(r.r); out body geom; node(r.r); out skel;`;
+let turns=[],last=null,heading=null;
+
+const rad=d=>d*Math.PI/180;
+function dist(a,b){
+  const x=rad(b.lon-a.lon)*Math.cos(rad((a.lat+b.lat)/2)),y=rad(b.lat-a.lat);
+  return Math.hypot(x,y)*6371000;
+}
+function bearing(a,b){
+  const x=(b.lon-a.lon)*Math.cos(rad(a.lat)),y=b.lat-a.lat;
+  return (Math.atan2(x,y)*180/Math.PI+360)%360;
+}
+const angle=(a,b)=>Math.abs(((a-b+540)%360)-180);
+
+function build(els){
+  const ways={},nodes={},out=[];
+  for(const e of els){ if(e.type==="way")ways[e.id]=e; if(e.type==="node")nodes[e.id]=e; }
+  for(const r of els.filter(e=>e.type==="relation")){
+    const m=role=>r.members.find(x=>x.role===role);
+    const from=m("from")&&ways[m("from").ref],via=m("via");
+    if(!from||!via)continue;
+    const viaIds=via.type==="node"?[via.ref]:(ways[via.ref]?.nodes||[]);
+    let i=from.nodes.findIndex(n=>viaIds.includes(n));
+    if(i<0)continue;
+    const pts=from.geometry,end=pts[i],step=i===0?1:-1;
+    let back=end;
+    for(let j=i+step;pts[j];j+=step){ back=pts[j]; if(dist(back,end)>=25)break; }
+    if(back!==end)out.push({id:r.id,at:end,dir:bearing(back,end),warned:0});
+  }
+  return out;
+}
+
+async function load(){
+  try{
+    const res=await fetch("https://overpass-api.de/api/interpreter",{method:"POST",body:new URLSearchParams({data:QUERY})});
+    if(!res.ok)throw new Error(res.status);
+    const els=(await res.json()).elements;
+    turns=build(els);
+    if(!turns.length)throw new Error("empty");
+    try{localStorage.setItem("turns",JSON.stringify(turns))}catch(e){}
+  }catch(e){
+    try{turns=JSON.parse(localStorage.getItem("turns"))||[]}catch(x){}
+  }
+  if(turns.length){$("status").textContent=turns.length+" turns loaded";$("start").disabled=false;}
+  else $("status").textContent="Couldn’t load turns. Check your connection and reload.";
+}
+
+function speak(){
+  speechSynthesis.cancel();
+  speechSynthesis.speak(new SpeechSynthesisUtterance("Be careful, no left turn."));
+  $("sign").classList.add("on");
+  setTimeout(()=>$("sign").classList.remove("on"),5000);
+}
+
+function onPosition({coords:c}){
+  const here={lat:c.latitude,lon:c.longitude},speed=c.speed||0;
+  if(c.heading!=null&&!isNaN(c.heading)&&speed>1)heading=c.heading;
+  else if(last&&dist(last,here)>8)heading=bearing(last,here);
+  else if(last){return;}
+  const prev=last; last=here;
+  $("status").textContent="Watching. GPS accuracy "+Math.round(c.accuracy)+" m";
+  if(!prev||heading===null||c.accuracy>40)return;
+  // warn earlier at higher speed: about 8 seconds ahead
+  const reach=Math.min(200,Math.max(80,speed*8)),now=Date.now();
+  for(const t of turns){
+    const d=dist(here,t.at);
+    if(d<reach && d<dist(prev,t.at) && angle(heading,t.dir)<30 &&
+       angle(heading,bearing(here,t.at))<45 && now-t.warned>60000){
+      t.warned=now; speak(); break;
+    }
+  }
+}
+
+async function keepAwake(){ try{await navigator.wakeLock.request("screen")}catch(e){} }
+
+$("test").onclick=speak;
+$("start").onclick=()=>{
+  $("start").disabled=true;
+  $("start").textContent="Driving mode on";
+  $("status").textContent="Waiting for GPS…";
+  speechSynthesis.speak(new SpeechSynthesisUtterance("Warnings on."));
+  keepAwake();
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)keepAwake()});
+  navigator.geolocation.watchPosition(onPosition,
+    e=>$("status").textContent=e.code===1?"Allow location access, then reload.":"No GPS signal yet.",
+    {enableHighAccuracy:true,maximumAge:0});
+};
+load();
+</script>
 </body>
 </html>
