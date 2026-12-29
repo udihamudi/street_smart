@@ -20,6 +20,7 @@ button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;b
 <p id="status" role="status">Loading turns…</p>
 <button id="start" disabled>Start driving</button>
 <button id="test">Test the voice</button>
+<p id="report" style="text-align:left;white-space:pre-line"></p>
 <p id="count">Alerts: 0</p>
 <button id="stop">Stop</button>
 <button id="reset">Reset</button>
@@ -60,7 +61,8 @@ function build(els){
     for(let j=i+step;pts[j];j+=step){ back=pts[j]; if(dist(back,end)>=25)break; }
     const path=[end];
     for(let j=i+step,len=0;pts[j]&&len<200;j+=step){ len+=dist(path[path.length-1],pts[j]); path.push(pts[j]); }
-    if(back!==end)out.push({id:r.id,path,back,at:end,dir:bearing(back,end),warned:0});
+    const to=m("to")&&ways[m("to").ref];
+    if(back!==end)out.push({id:r.id,label:`${from.tags?.name||"unnamed road"} → ${to?.tags?.name||"unnamed road"}`,path,back,at:end,dir:bearing(back,end),warned:0});
   }
   return out;
 }
@@ -116,7 +118,7 @@ function speak(){
 }
 
 const log=[];
-let alerts=0,stopped=false,watch=null;
+let simNow=null,alerts=0,stopped=false,watch=null;
 function note(line){
   $("debug").textContent=line;
   log.push(new Date().toLocaleTimeString()+" "+line);
@@ -141,7 +143,7 @@ function onPosition({coords:c}){
   $("status").textContent="Watching. GPS accuracy "+Math.round(c.accuracy)+" m";
   if(!prev||heading===null||c.accuracy>40)return;
   // warn earlier at higher speed: about 8 seconds ahead
-  const reach=Math.min(200,Math.max(80,speed*8)),now=Date.now();
+  const reach=Math.min(200,Math.max(80,speed*8)),now=simNow??Date.now();
   for(const t of turns){
     const d=dist(here,t.at);
     if(d<reach && d<dist(prev,t.at) && now-t.warned>60000 && onRoad(t,here)){
@@ -156,7 +158,7 @@ $("test").onclick=()=>{stopped=false;speak()};
 function clearAll(){
   alerts=0; log.length=0; last=null; heading=null; turns.forEach(t=>t.warned=0);
   try{localStorage.removeItem("log")}catch(e){}
-  $("count").textContent="Alerts: 0"; $("debug").textContent="";
+  $("count").textContent="Alerts: 0"; $("debug").textContent=""; $("report").textContent="";
 }
 // stop keeps the count and log, reset clears them too
 function stop(){
@@ -167,12 +169,11 @@ function stop(){
 }
 $("stop").onclick=stop;
 $("reset").onclick=()=>{stop();clearAll();$("status").textContent=turns.length+" turns loaded"};
-$("sim").addEventListener("click",beep);
 // a ride on real roads past 6 turns, starting at Library Ave, played 5x fast
 $("sim").onclick=async()=>{
   if(!turns.length){$("status").textContent="No turns loaded yet";return}
   $("sim").disabled=true; $("start").disabled=true; stopped=false; clearAll();
-  speechSynthesis.speak(new SpeechSynthesisUtterance("Simulated ride started."));
+  $("report").textContent=""; $("status").textContent="Building the ride…";
   try{
     let here={lat:39.6816422,lon:-75.7362338},left=turns.filter(t=>t.back);
     const stops=[];
@@ -190,16 +191,20 @@ $("sim").onclick=async()=>{
       for(let k=0;k<n;k++)ride.push({lat:p.lat+(q.lat-p.lat)*k/n,lon:p.lon+(q.lon-p.lon)*k/n,dir});
     }
     const passed=turns.filter(t=>ride.some(p=>dist(p,t.at)<15&&angle(p.dir,t.dir)<30));
-    last=null; heading=null; turns.forEach(t=>t.warned=0);
-    const jitter=()=>(Math.random()-.5)*.00006; // about 3 m
-    for(const p of ride){
-      if(stopped)break;
-      onPosition({coords:{latitude:p.lat+jitter(),longitude:p.lon+jitter(),speed:11,heading:p.dir,accuracy:8}});
-      await new Promise(r=>setTimeout(r,200));
-    }
-    const ok=passed.filter(t=>t.warned).length;
-    $("status").textContent=stopped?`Stopped. Alerts: ${alerts}`:`Ride done: warned at ${ok} of ${passed.length} turns passed`;
-    note("RIDE missed: "+(passed.filter(t=>!t.warned).map(t=>t.id).join(" ")||"none"));
+    // run instantly on a pretend clock: ride starts 10:00, one point per second
+    const start=new Date(2000,0,1,10,0,0).getTime();
+    const clock=ms=>new Date(ms).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"});
+    const lines=[],seen=new Set();
+    clearAll(); muted=true;
+    ride.forEach((p,i)=>{
+      simNow=start+i*1000;
+      onPosition({coords:{latitude:p.lat,longitude:p.lon,speed:11,heading:p.dir,accuracy:8}});
+      for(const t of turns)if(t.warned===simNow){ seen.add(t); lines.push(`${clock(simNow)}  ALERT ${alerts}: ${t.label||t.id}`); }
+    });
+    muted=false; simNow=null;
+    for(const t of passed)if(!seen.has(t))lines.push(`MISSED: ${t.label||t.id}`);
+    $("report").textContent=[`${clock(start)}  Ride started`,...lines,`${clock(start+ride.length*1000)}  Ride done`].join("\n");
+    $("status").textContent=`${alerts} alerts`;
     last=null; heading=null; turns.forEach(t=>t.warned=0);
   }catch(e){$("status").textContent="Ride failed: "+e.message}
   $("sim").disabled=false; $("start").disabled=false;
