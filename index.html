@@ -20,6 +20,9 @@ button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;b
 <p id="status" role="status">Loading turns…</p>
 <button id="start" disabled>Start driving</button>
 <button id="test">Test the voice</button>
+<p id="count">Alerts: 0</p>
+<button id="stop">Stop</button>
+<button id="reset">Reset</button>
 <button id="sim">Simulate a full ride</button>
 <button id="copy">Copy drive log</button>
 <p id="debug"></p>
@@ -55,7 +58,9 @@ function build(els){
     const pts=from.geometry,end=pts[i],step=i===0?1:-1;
     let back=end;
     for(let j=i+step;pts[j];j+=step){ back=pts[j]; if(dist(back,end)>=25)break; }
-    if(back!==end)out.push({id:r.id,back,at:end,dir:bearing(back,end),warned:0});
+    const path=[end];
+    for(let j=i+step,len=0;pts[j]&&len<200;j+=step){ len+=dist(path[path.length-1],pts[j]); path.push(pts[j]); }
+    if(back!==end)out.push({id:r.id,path,back,at:end,dir:bearing(back,end),warned:0});
   }
   return out;
 }
@@ -76,15 +81,42 @@ async function load(){
 }
 
 let muted=false,hits=0;
+let audio;
+function beep(){
+  try{
+    audio=audio||new AudioContext(); audio.resume();
+    const o=audio.createOscillator(); o.frequency.value=880; o.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime+.3);
+  }catch(e){}
+}
+// is "here" on the approach road, travelling toward the turn?
+function onRoad(t,here){
+  const p=t.path||[t.at,t.back];
+  for(let j=0;j+1<p.length;j++){
+    const b=p[j],a=p[j+1],k=Math.cos(rad(b.lat));
+    const x=(b.lon-a.lon)*k,y=b.lat-a.lat,px=(here.lon-a.lon)*k,py=here.lat-a.lat;
+    const f=Math.max(0,Math.min(1,(px*x+py*y)/(x*x+y*y||1)));
+    if(Math.hypot(px-f*x,py-f*y)*111195<20 && angle(heading,bearing(a,b))<35)return true;
+  }
+  return false;
+}
 function speak(){
   hits++; if(muted)return;
-  speechSynthesis.cancel();
-  speechSynthesis.speak(new SpeechSynthesisUtterance("Be careful, no left turn."));
+  beep();
+  if(speechSynthesis.speaking)speechSynthesis.cancel();
+  setTimeout(()=>{
+    if(stopped)return;
+    const u=new SpeechSynthesisUtterance("Be careful, no left turn.");
+    u.onstart=()=>note("VOICE started");
+    u.onerror=e=>note("VOICE error "+e.error);
+    speechSynthesis.speak(u);
+  },350);
   $("sign").classList.add("on");
   setTimeout(()=>$("sign").classList.remove("on"),5000);
 }
 
 const log=[];
+let alerts=0,stopped=false,watch=null;
 function note(line){
   $("debug").textContent=line;
   log.push(new Date().toLocaleTimeString()+" "+line);
@@ -112,20 +144,34 @@ function onPosition({coords:c}){
   const reach=Math.min(200,Math.max(80,speed*8)),now=Date.now();
   for(const t of turns){
     const d=dist(here,t.at);
-    if(d<reach && d<dist(prev,t.at) && angle(heading,t.dir)<30 &&
-       angle(heading,bearing(here,t.at))<45 && now-t.warned>60000){
-      t.warned=now; note("WARN turn "+t.id); speak(); break;
+    if(d<reach && d<dist(prev,t.at) && now-t.warned>60000 && onRoad(t,here)){
+      t.warned=now; $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+t.id); speak(); break;
     }
   }
 }
 
 async function keepAwake(){ try{await navigator.wakeLock.request("screen")}catch(e){} }
 
-$("test").onclick=speak;
+$("test").onclick=()=>{stopped=false;speak()};
+function clearAll(){
+  alerts=0; log.length=0; last=null; heading=null; turns.forEach(t=>t.warned=0);
+  try{localStorage.removeItem("log")}catch(e){}
+  $("count").textContent="Alerts: 0"; $("debug").textContent="";
+}
+// stop keeps the count and log, reset clears them too
+function stop(){
+  stopped=true; speechSynthesis.cancel();
+  if(watch!==null){navigator.geolocation.clearWatch(watch);watch=null}
+  $("start").disabled=!turns.length; $("start").textContent="Start driving";
+  $("sim").disabled=false; $("status").textContent=`Stopped. Alerts: ${alerts}`;
+}
+$("stop").onclick=stop;
+$("reset").onclick=()=>{stop();clearAll();$("status").textContent=turns.length+" turns loaded"};
+$("sim").addEventListener("click",beep);
 // a ride on real roads past 6 turns, starting at Library Ave, played 5x fast
 $("sim").onclick=async()=>{
   if(!turns.length){$("status").textContent="No turns loaded yet";return}
-  $("sim").disabled=true;
+  $("sim").disabled=true; $("start").disabled=true; stopped=false; clearAll();
   speechSynthesis.speak(new SpeechSynthesisUtterance("Simulated ride started."));
   try{
     let here={lat:39.6816422,lon:-75.7362338},left=turns.filter(t=>t.back);
@@ -147,15 +193,16 @@ $("sim").onclick=async()=>{
     last=null; heading=null; turns.forEach(t=>t.warned=0);
     const jitter=()=>(Math.random()-.5)*.00006; // about 3 m
     for(const p of ride){
+      if(stopped)break;
       onPosition({coords:{latitude:p.lat+jitter(),longitude:p.lon+jitter(),speed:11,heading:p.dir,accuracy:8}});
       await new Promise(r=>setTimeout(r,200));
     }
     const ok=passed.filter(t=>t.warned).length;
-    $("status").textContent=`Ride done: warned at ${ok} of ${passed.length} turns passed`;
+    $("status").textContent=stopped?`Stopped. Alerts: ${alerts}`:`Ride done: warned at ${ok} of ${passed.length} turns passed`;
     note("RIDE missed: "+(passed.filter(t=>!t.warned).map(t=>t.id).join(" ")||"none"));
     last=null; heading=null; turns.forEach(t=>t.warned=0);
   }catch(e){$("status").textContent="Ride failed: "+e.message}
-  $("sim").disabled=false;
+  $("sim").disabled=false; $("start").disabled=false;
 };
 $("copy").onclick=async()=>{
   let text=log.join("\n");
@@ -165,13 +212,14 @@ $("copy").onclick=async()=>{
 };
 document.addEventListener("visibilitychange",()=>note(document.hidden?"PAGE HIDDEN":"PAGE VISIBLE"));
 $("start").onclick=()=>{
-  $("start").disabled=true;
+  $("start").disabled=true; $("sim").disabled=true; stopped=false;
+  beep();
   $("start").textContent="Driving mode on";
   $("status").textContent="Waiting for GPS…";
   speechSynthesis.speak(new SpeechSynthesisUtterance("Warnings on."));
   keepAwake();
   document.addEventListener("visibilitychange",()=>{if(!document.hidden)keepAwake()});
-  navigator.geolocation.watchPosition(onPosition,
+  watch=navigator.geolocation.watchPosition(onPosition,
     e=>$("status").textContent=e.code===1?"Allow location access, then reload.":"No GPS signal yet.",
     {enableHighAccuracy:true,maximumAge:0});
 };
