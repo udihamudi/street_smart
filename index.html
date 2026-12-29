@@ -20,6 +20,9 @@ button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;b
 <p id="status" role="status">Loading turns…</p>
 <button id="start" disabled>Start driving</button>
 <button id="test">Test the voice</button>
+<button id="sim">Simulate a full ride</button>
+<button id="copy">Copy drive log</button>
+<p id="debug"></p>
 <p><small>Map data © OpenStreetMap contributors. Can be wrong or missing turns. Always follow posted signs.</small></p>
 <script>
 const $=id=>document.getElementById(id);
@@ -52,7 +55,7 @@ function build(els){
     const pts=from.geometry,end=pts[i],step=i===0?1:-1;
     let back=end;
     for(let j=i+step;pts[j];j+=step){ back=pts[j]; if(dist(back,end)>=25)break; }
-    if(back!==end)out.push({id:r.id,at:end,dir:bearing(back,end),warned:0});
+    if(back!==end)out.push({id:r.id,back,at:end,dir:bearing(back,end),warned:0});
   }
   return out;
 }
@@ -72,15 +75,33 @@ async function load(){
   else $("status").textContent="Couldn’t load turns. Check your connection and reload.";
 }
 
+let muted=false,hits=0;
 function speak(){
+  hits++; if(muted)return;
   speechSynthesis.cancel();
   speechSynthesis.speak(new SpeechSynthesisUtterance("Be careful, no left turn."));
   $("sign").classList.add("on");
   setTimeout(()=>$("sign").classList.remove("on"),5000);
 }
 
+const log=[];
+function note(line){
+  $("debug").textContent=line;
+  log.push(new Date().toLocaleTimeString()+" "+line);
+  if(log.length>600)log.shift();
+  try{localStorage.setItem("log",log.join("\n"))}catch(e){}
+}
+function diagnose(here,c){
+  let t=null,d=Infinity;
+  for(const x of turns){const n=dist(here,x.at);if(n<d){d=n;t=x}}
+  if(!t)return;
+  const diff=v=>heading===null?"?":Math.round(angle(heading,v));
+  note(`near ${Math.round(d)}m road-diff ${diff(t.dir)} ahead-diff ${diff(bearing(here,t.at))} speed ${(c.speed||0).toFixed(1)} acc ${Math.round(c.accuracy)} turn ${t.id}`);
+}
+
 function onPosition({coords:c}){
   const here={lat:c.latitude,lon:c.longitude},speed=c.speed||0;
+  diagnose(here,c);
   if(c.heading!=null&&!isNaN(c.heading)&&speed>1)heading=c.heading;
   else if(last&&dist(last,here)>8)heading=bearing(last,here);
   else if(last){return;}
@@ -93,7 +114,7 @@ function onPosition({coords:c}){
     const d=dist(here,t.at);
     if(d<reach && d<dist(prev,t.at) && angle(heading,t.dir)<30 &&
        angle(heading,bearing(here,t.at))<45 && now-t.warned>60000){
-      t.warned=now; speak(); break;
+      t.warned=now; note("WARN turn "+t.id); speak(); break;
     }
   }
 }
@@ -101,6 +122,48 @@ function onPosition({coords:c}){
 async function keepAwake(){ try{await navigator.wakeLock.request("screen")}catch(e){} }
 
 $("test").onclick=speak;
+// a ride on real roads past 6 turns, starting at Library Ave, played 5x fast
+$("sim").onclick=async()=>{
+  if(!turns.length){$("status").textContent="No turns loaded yet";return}
+  $("sim").disabled=true;
+  speechSynthesis.speak(new SpeechSynthesisUtterance("Simulated ride started."));
+  try{
+    let here={lat:39.6816422,lon:-75.7362338},left=turns.filter(t=>t.back);
+    const stops=[];
+    while(stops.length<6&&left.length){
+      const t=left.reduce((x,y)=>dist(here,y.at)<dist(here,x.at)?y:x);
+      stops.push(t); here=t.at; left=left.filter(x=>dist(x.at,t.at)>200);
+    }
+    const path=stops.flatMap(t=>[t.back,t.at]).map(p=>p.lon+","+p.lat).join(";");
+    const res=await fetch(`https://router.project-osrm.org/route/v1/driving/${path}?overview=full&geometries=geojson`);
+    const line=(await res.json()).routes[0].geometry.coordinates.map(([lon,lat])=>({lat,lon}));
+    // one point every 11 m (about 25 mph, one GPS fix per second)
+    const ride=[];
+    for(let i=1;i<line.length;i++){
+      const p=line[i-1],q=line[i],n=Math.ceil(dist(p,q)/11),dir=bearing(p,q);
+      for(let k=0;k<n;k++)ride.push({lat:p.lat+(q.lat-p.lat)*k/n,lon:p.lon+(q.lon-p.lon)*k/n,dir});
+    }
+    const passed=turns.filter(t=>ride.some(p=>dist(p,t.at)<15&&angle(p.dir,t.dir)<30));
+    last=null; heading=null; turns.forEach(t=>t.warned=0);
+    const jitter=()=>(Math.random()-.5)*.00006; // about 3 m
+    for(const p of ride){
+      onPosition({coords:{latitude:p.lat+jitter(),longitude:p.lon+jitter(),speed:11,heading:p.dir,accuracy:8}});
+      await new Promise(r=>setTimeout(r,200));
+    }
+    const ok=passed.filter(t=>t.warned).length;
+    $("status").textContent=`Ride done: warned at ${ok} of ${passed.length} turns passed`;
+    note("RIDE missed: "+(passed.filter(t=>!t.warned).map(t=>t.id).join(" ")||"none"));
+    last=null; heading=null; turns.forEach(t=>t.warned=0);
+  }catch(e){$("status").textContent="Ride failed: "+e.message}
+  $("sim").disabled=false;
+};
+$("copy").onclick=async()=>{
+  let text=log.join("\n");
+  try{text=text||localStorage.getItem("log")||""}catch(e){}
+  try{await navigator.clipboard.writeText(text||"log is empty");$("debug").textContent="Log copied"}
+  catch(e){$("debug").textContent="Couldn’t copy the log"}
+};
+document.addEventListener("visibilitychange",()=>note(document.hidden?"PAGE HIDDEN":"PAGE VISIBLE"));
 $("start").onclick=()=>{
   $("start").disabled=true;
   $("start").textContent="Driving mode on";
