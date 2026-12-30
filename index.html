@@ -31,7 +31,7 @@ button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;b
 <script>
 const $=id=>document.getElementById(id);
 const QUERY=`[out:json][timeout:60];
-rel(around:5000,39.6837,-75.7497)[type=restriction][restriction~"^(no_left_turn|only_right_turn|only_straight_on)$"]->.r;
+rel(39.62,-75.82,39.79,-75.50)[type=restriction][restriction~"^(no|only)_"]->.r;
 .r out body; way(r.r); out body geom; node(r.r); out skel;`;
 let turns=[],last=null,heading=null;
 
@@ -45,6 +45,11 @@ function bearing(a,b){
   return (Math.atan2(x,y)*180/Math.PI+360)%360;
 }
 const angle=(a,b)=>Math.abs(((a-b+540)%360)-180);
+
+const NAMES={no_left_turn:"No left turn",no_right_turn:"No right turn",no_u_turn:"No U-turn",
+  no_straight_on:"No going straight",only_left_turn:"Left turn only",only_right_turn:"Right turn only",
+  only_straight_on:"Straight only",no_entry:"No entry",no_exit:"No exit"};
+function ruleName(r){ return NAMES[r]||"Turn restriction"; }
 
 function build(els){
   const ways={},nodes={},out=[];
@@ -62,7 +67,7 @@ function build(els){
     const path=[end];
     for(let j=i+step,len=0;pts[j]&&len<200;j+=step){ len+=dist(path[path.length-1],pts[j]); path.push(pts[j]); }
     const to=m("to")&&ways[m("to").ref];
-    if(back!==end)out.push({id:r.id,label:`${from.tags?.name||"unnamed road"} → ${to?.tags?.name||"unnamed road"}`,path,back,at:end,dir:bearing(back,end),warned:0});
+    if(back!==end)out.push({id:r.id,name:ruleName(r.tags?.restriction),label:`${from.tags?.name||"unnamed road"} → ${to?.tags?.name||"unnamed road"}`,path,back,at:end,dir:bearing(back,end),warned:0});
   }
   return out;
 }
@@ -102,18 +107,18 @@ function onRoad(t,here){
   }
   return false;
 }
-function speak(){
+function speak(name="No left turn"){
   hits++; if(muted)return;
   beep();
   if(speechSynthesis.speaking)speechSynthesis.cancel();
   setTimeout(()=>{
     if(stopped)return;
-    const u=new SpeechSynthesisUtterance("Be careful, no left turn.");
+    const u=new SpeechSynthesisUtterance(`Be careful, ${name.toLowerCase()}.`);
     u.onstart=()=>note("VOICE started");
     u.onerror=e=>note("VOICE error "+e.error);
     speechSynthesis.speak(u);
   },350);
-  $("sign").classList.add("on");
+  if(name==="No left turn")$("sign").classList.add("on");
   setTimeout(()=>$("sign").classList.remove("on"),5000);
 }
 
@@ -147,7 +152,7 @@ function onPosition({coords:c}){
   for(const t of turns){
     const d=dist(here,t.at);
     if(d<reach && d<dist(prev,t.at) && now-t.warned>60000 && onRoad(t,here)){
-      t.warned=now; $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+t.id); speak(); break;
+      t.warned=now; $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+t.id); speak(t.name); break;
     }
   }
 }
@@ -155,6 +160,7 @@ function onPosition({coords:c}){
 async function keepAwake(){ try{await navigator.wakeLock.request("screen")}catch(e){} }
 
 $("test").onclick=()=>{stopped=false;speak()};
+
 function clearAll(){
   alerts=0; log.length=0; last=null; heading=null; turns.forEach(t=>t.warned=0);
   try{localStorage.removeItem("log")}catch(e){}
@@ -178,6 +184,7 @@ $("sim").onclick=async()=>{
     let here={lat:39.6816422,lon:-75.7362338},left=turns.filter(t=>t.back);
     const stops=[];
     while(stops.length<6&&left.length){
+      if(stops.length===3)here={lat:39.7459,lon:-75.5466};
       const t=left.reduce((x,y)=>dist(here,y.at)<dist(here,x.at)?y:x);
       stops.push(t); here=t.at; left=left.filter(x=>dist(x.at,t.at)>200);
     }
@@ -199,10 +206,10 @@ $("sim").onclick=async()=>{
     ride.forEach((p,i)=>{
       simNow=start+i*1000;
       onPosition({coords:{latitude:p.lat,longitude:p.lon,speed:11,heading:p.dir,accuracy:8}});
-      for(const t of turns)if(t.warned===simNow){ seen.add(t); lines.push(`${clock(simNow)}  ALERT ${alerts}: ${t.label||t.id}`); }
+      for(const t of turns)if(t.warned===simNow){ seen.add(t); lines.push(`${clock(simNow)}  ALERT ${alerts}: ${(t.name||"Turn restriction").toUpperCase()}, ${t.label||t.id}`); }
     });
     muted=false; simNow=null;
-    for(const t of passed)if(!seen.has(t))lines.push(`MISSED: ${t.label||t.id}`);
+    for(const t of passed)if(!seen.has(t))lines.push(`MISSED: ${t.name||""}, ${t.label||t.id}`);
     $("report").textContent=[`${clock(start)}  Ride started`,...lines,`${clock(start+ride.length*1000)}  Ride done`].join("\n");
     $("status").textContent=`${alerts} alerts`;
     last=null; heading=null; turns.forEach(t=>t.warned=0);
