@@ -22,10 +22,10 @@ button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;b
 <div id="sign" aria-hidden="true">↰</div>
 <p id="last">No alert to rate yet</p>
 <div class="pair"><button id="good">✓ Correct</button><button id="bad">✗ Wrong</button></div>
+<button id="undo">Undo last tap</button>
 <p>Missed a sign?</p>
 <div class="pair"><button id="m0">No left turn</button><button id="m1">No right turn</button><button id="m2">No U-turn</button><button id="m3">No straight</button></div>
-<button id="copyMarks">Copy my marks</button>
-<p id="saved" role="status">0 marks saved</p>
+<p id="saved" role="status">Taps go into the drive log</p>
 <p id="status" role="status">Loading turns…</p>
 <button id="start" disabled>Start driving</button>
 <button id="test">Test the voice</button>
@@ -92,6 +92,7 @@ async function load(){
   }catch(e){
     try{turns=JSON.parse(localStorage.getItem("turns"))||[]}catch(x){}
   }
+  base=turns; applyFixes();
   if(turns.length){$("status").textContent=turns.length+" turns loaded";$("start").disabled=false;}
   else $("status").textContent="Couldn’t load turns. Check your connection and reload.";
 }
@@ -159,28 +160,65 @@ function fixAgo(secs){
 function save(text){
   marks.push(`${new Date().toLocaleString()} | ${text}`);
   try{localStorage.setItem("marks",JSON.stringify(marks))}catch(e){}
-  $("saved").textContent=`${marks.length} marks saved. Last: ${text.split(" | ")[0]}`;
+  $("saved").textContent=`Logged: ${text.split(" | ")[0]}`;
 }
 function rate(word){
   if(!lastAlert){$("saved").textContent="No new alert to rate";return}
-  save(`${word} | ${lastAlert}`); lastAlert=null; $("last").textContent="Rated";
+  save(`${word} | ${lastAlert}`); lastAlert=null;
+  addFix({kind:word==="WRONG"?"mute":"ok",id:lastId});
+  $("last").textContent=word==="WRONG"?"Muted. Undo to restore.":"Marked correct";
 }
 function missed(type){
   const now=fixAgo(0),before=fixAgo(5);
-  save(`MISSED ${type} | tapped at ${spot(now)} | 5s earlier ${spot(before)} | heading ${heading===null?"?":Math.round(heading)}`);
+  let near="none",best=Infinity;
+  if(now)for(const t of turns){const d=dist(now,t.at);if(d<best){best=d;near=`${t.name} turn ${t.id}, ${Math.round(d)}m away`}}
+  save(`MISSED ${type} | closest known: ${near} | tapped at ${spot(now)} | 5s earlier ${spot(before)} | heading ${heading===null?"?":Math.round(heading)}`);
+  if(!addRule(type))$("saved").textContent="Logged, but not added: not enough driving to get a direction";
 }
+$("undo").onclick=()=>{
+  const f=fixes.pop();
+  if(!f){$("saved").textContent="Nothing to undo";return}
+  try{localStorage.setItem("fixes",JSON.stringify(fixes))}catch(e){}
+  applyFixes(); save(`UNDO ${f.kind} ${f.id??f.rule.name}`); $("last").textContent="Undone";
+};
 $("good").onclick=()=>rate("CORRECT");
 $("bad").onclick=()=>rate("WRONG");
 ["No left turn","No right turn","No U-turn","No straight"].forEach((n,i)=>$("m"+i).onclick=()=>missed(n));
-$("copyMarks").onclick=async()=>{
-  try{await navigator.clipboard.writeText(marks.join("\n")||"no marks");$("saved").textContent=`Copied ${marks.length} marks`}
-  catch(e){$("saved").textContent="Couldn’t copy"}
-};
+// corrections from your taps, layered on top of the map data
+let base=[],fixes=[],crumbs=[],lastId=null;
+try{fixes=JSON.parse(localStorage.getItem("fixes"))||[]}catch(e){}
+function applyFixes(){
+  const muted=new Set(fixes.filter(f=>f.kind==="mute").map(f=>f.id));
+  const mine=fixes.filter(f=>f.kind==="add").map(f=>f.rule);
+  turns=[...base,...mine].filter(t=>!muted.has(t.id));
+}
+function addFix(f){
+  fixes.push(f);
+  try{localStorage.setItem("fixes",JSON.stringify(fixes))}catch(e){}
+  applyFixes();
+}
+// a missed sign becomes your own rule, for this direction of travel only
+function addRule(type){
+  const at=fixAgo(0);
+  if(!at)return false;
+  const path=[{lat:at.lat,lon:at.lon}];
+  for(let j=crumbs.length-1,len=0;j>=0&&len<200;j--){
+    const d=dist(path[path.length-1],crumbs[j]);
+    if(d<8)continue;
+    if(d>100)break;
+    len+=d; path.push(crumbs[j]);
+  }
+  if(path.length<3)return false;
+  const back=path[2];
+  addFix({kind:"add",rule:{id:"mine-"+Date.now(),name:type,label:"(your mark)",at:path[0],back,path,dir:bearing(back,path[0]),warned:Date.now()}});
+  return true;
+}
 
 function onPosition({coords:c}){
   const here={lat:c.latitude,lon:c.longitude},speed=c.speed||0;
   diagnose(here,c);
-  if(simNow===null){trail.push({...here,time:Date.now()});if(trail.length>60)trail.shift()}
+  if(simNow===null){trail.push({...here,time:Date.now()});if(trail.length>60)trail.shift();
+    if(!crumbs.length||dist(crumbs[crumbs.length-1],here)>=8){crumbs.push(here);if(crumbs.length>40)crumbs.shift()}}
   if(c.heading!=null&&!isNaN(c.heading)&&speed>1)heading=c.heading;
   else if(last&&dist(last,here)>8)heading=bearing(last,here);
   else if(last){return;}
@@ -195,6 +233,7 @@ function onPosition({coords:c}){
       t.warned=now; $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+t.id); speak(t.name);
       if(simNow===null){
         lastAlert=`${t.name||"Turn restriction"} ${t.label||""} | turn ${t.id} at ${spot(t.at)} | warned at ${spot(here)}, ${Math.round(d)}m before`;
+        lastId=t.id; save(`ALERT | ${lastAlert}`);
         $("last").textContent=`Rate: ${t.name||"alert"}, ${t.label||t.id}`;
       }
       break;
@@ -262,10 +301,8 @@ $("sim").onclick=async()=>{
   $("sim").disabled=false; $("start").disabled=false;
 };
 $("copy").onclick=async()=>{
-  let text=log.join("\n");
-  try{text=text||localStorage.getItem("log")||""}catch(e){}
-  try{await navigator.clipboard.writeText(text||"log is empty");$("debug").textContent="Log copied"}
-  catch(e){$("debug").textContent="Couldn’t copy the log"}
+  try{await navigator.clipboard.writeText(marks.join("\n")||"log is empty");$("saved").textContent=`Copied ${marks.length} lines`}
+  catch(e){$("saved").textContent="Couldn’t copy the log"}
 };
 document.addEventListener("visibilitychange",()=>note(document.hidden?"PAGE HIDDEN":"PAGE VISIBLE"));
 $("start").onclick=()=>{
