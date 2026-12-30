@@ -20,8 +20,7 @@ button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;b
 </head>
 <body>
 <div id="sign" aria-hidden="true">↰</div>
-<p id="last">No alert to rate yet</p>
-<div class="pair"><button id="good">✓ Correct</button><button id="bad">✗ Wrong</button></div>
+<div id="rows"><p>No alerts to rate yet</p></div>
 <button id="undo">Undo last tap</button>
 <p>Missed a sign?</p>
 <div class="pair"><button id="m0">No left turn</button><button id="m1">No right turn</button><button id="m2">No U-turn</button><button id="m3">No straight</button></div>
@@ -117,19 +116,21 @@ function onRoad(t,here){
   }
   return false;
 }
-function speak(name="No left turn"){
+let turnToSpeak=0;
+function speak(names=["No left turn"]){
   hits++; if(muted)return;
   beep();
   if(speechSynthesis.speaking)speechSynthesis.cancel();
-  setTimeout(()=>{
-    if(stopped)return;
-    const u=new SpeechSynthesisUtterance(`Be careful, ${name.toLowerCase()}.`);
-    u.onstart=()=>note("VOICE started");
+  const mine=++turnToSpeak;
+  if(names.some(n=>n==="No left turn")){ $("sign").classList.add("on"); setTimeout(()=>$("sign").classList.remove("on"),5000); }
+  const say=k=>{
+    if(stopped||mine!==turnToSpeak||k>=names.length)return;
+    const u=new SpeechSynthesisUtterance(`${names[k]}.`);
+    u.onend=()=>setTimeout(()=>say(k+1),1000);
     u.onerror=e=>note("VOICE error "+e.error);
     speechSynthesis.speak(u);
-  },350);
-  if(name.includes("No left turn"))$("sign").classList.add("on");
-  setTimeout(()=>$("sign").classList.remove("on"),5000);
+  };
+  setTimeout(()=>say(0),350);
 }
 
 const log=[];
@@ -149,7 +150,7 @@ function diagnose(here,c){
 }
 
 // ratings and misses, kept on the phone until you copy them
-let marks=[],trail=[],lastAlert=null;
+let marks=[],trail=[];
 try{marks=JSON.parse(localStorage.getItem("marks"))||[]}catch(e){}
 const spot=p=>p?`${p.lat.toFixed(6)},${p.lon.toFixed(6)}`:"no GPS";
 // newest fix at least "secs" seconds old, ignoring stale ones
@@ -162,11 +163,17 @@ function save(text){
   try{localStorage.setItem("marks",JSON.stringify(marks))}catch(e){}
   $("saved").textContent=`Logged: ${text.split(" | ")[0]}`;
 }
-function rate(word){
-  if(!lastAlert){$("saved").textContent="No new alert to rate";return}
-  save(`${word} | ${lastAlert}`); lastAlert=null;
-  addFix({kind:word==="WRONG"?"mute":"ok",ids:lastIds});
-  $("last").textContent=word==="WRONG"?"Muted. Undo to restore.":"Marked correct";
+let pending=[];
+function showRows(){
+  $("rows").innerHTML=pending.map((x,i)=>`<p>${x.name}<br><small>${x.road}</small></p>
+    <div class="pair"><button data-i="${i}" data-w="CORRECT">✓ Correct</button><button data-i="${i}" data-w="WRONG">✗ Wrong</button></div>`).join("")||"<p>No alerts to rate</p>";
+}
+function rate(word,i){
+  const item=pending.splice(i,1)[0];
+  if(!item)return;
+  save(`${word} | ${item.log}`);
+  addFix({kind:word==="WRONG"?"mute":"ok",ids:item.ids});
+  showRows();
 }
 function missed(type){
   const now=fixAgo(0),before=fixAgo(5);
@@ -179,13 +186,12 @@ $("undo").onclick=()=>{
   const f=fixes.pop();
   if(!f){$("saved").textContent="Nothing to undo";return}
   try{localStorage.setItem("fixes",JSON.stringify(fixes))}catch(e){}
-  applyFixes(); save(`UNDO ${f.kind} ${f.ids??f.id??f.rule.name}`); $("last").textContent="Undone";
+  applyFixes(); save(`UNDO ${f.kind} ${f.ids??f.id??f.rule.name}`);
 };
-$("good").onclick=()=>rate("CORRECT");
-$("bad").onclick=()=>rate("WRONG");
+$("rows").onclick=e=>{const b=e.target.closest("button");if(b)rate(b.dataset.w,+b.dataset.i)};
 ["No left turn","No right turn","No U-turn","No straight"].forEach((n,i)=>$("m"+i).onclick=()=>missed(n));
 // corrections from your taps, layered on top of the map data
-let base=[],fixes=[],crumbs=[],lastIds=[];
+let base=[],fixes=[],crumbs=[];
 try{fixes=JSON.parse(localStorage.getItem("fixes"))||[]}catch(e){}
 function applyFixes(){
   const muted=new Set(fixes.filter(f=>f.kind==="mute").flatMap(f=>f.ids||[f.id]));
@@ -232,16 +238,20 @@ function onPosition({coords:c}){
     if(d<reach && d<dist(prev,t.at) && now-t.warned>60000 && d>15 && angle(heading,bearing(here,t.at))<60 && onRoad(t,here)){
       const group=turns.filter(x=>x===t||(now-x.warned>60000&&dist(x.at,t.at)<60&&angle(x.dir,t.dir)<35));
       group.forEach(x=>x.warned=now);
-      const names=[...new Set(group.map(x=>x.name||"Turn restriction"))].join(", ");
-      const roads=[...new Set(group.map(x=>x.label||x.id))].join("; ");
-      $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+group.map(x=>x.id).join(" "));
-      speak(names);
-      if(simNow===null){
-        lastIds=group.map(x=>x.id);
-        lastAlert=`${names} ${roads} | turn ${lastIds.join(" ")} at ${spot(t.at)} | warned at ${spot(here)}, ${Math.round(d)}m before`;
-        save(`ALERT | ${lastAlert}`);
-        $("last").textContent=`Rate: ${names}, ${roads}`;
+      const items=[...new Set(group.map(x=>x.name||"Turn restriction"))].map(name=>{
+        const same=group.filter(x=>(x.name||"Turn restriction")===name);
+        return {name,ids:same.map(x=>x.id),road:[...new Set(same.map(x=>x.label||x.id))].join("; ")};
+      });
+      for(const item of items){
+        note("WARN "+(++alerts)+" turn "+item.ids.join(" "));
+        if(simNow===null){
+          item.log=`${item.name} ${item.road} | turn ${item.ids.join(" ")} at ${spot(t.at)} | warned at ${spot(here)}, ${Math.round(d)}m before`;
+          save(`ALERT | ${item.log}`);
+        }
       }
+      $("count").textContent="Alerts: "+alerts;
+      if(simNow===null){ pending=[...items,...pending].slice(0,6); showRows(); }
+      speak(items.map(x=>x.name));
       break;
     }
   }
@@ -297,7 +307,9 @@ $("sim").onclick=async()=>{
       simNow=start+i*1000;
       onPosition({coords:{latitude:p.lat,longitude:p.lon,speed:11,heading:p.dir,accuracy:8}});
       const g=turns.filter(t=>t.warned===simNow);
-      if(g.length){ g.forEach(t=>seen.add(t)); lines.push(`${clock(simNow)}  ALERT ${alerts}: ${[...new Set(g.map(t=>(t.name||"Turn restriction").toUpperCase()))].join(" + ")}, ${[...new Set(g.map(t=>t.label||t.id))].join("; ")}`); }
+      g.forEach(t=>seen.add(t));
+      const found=[...new Set(g.map(t=>t.name||"Turn restriction"))];
+      found.forEach((n,k)=>lines.push(`${clock(simNow)}  ALERT ${alerts-found.length+k+1}: ${n.toUpperCase()}, ${[...new Set(g.filter(t=>(t.name||"Turn restriction")===n).map(t=>t.label||t.id))].join("; ")}`));
     });
     muted=false; simNow=null;
     for(const t of passed)if(!seen.has(t)){
