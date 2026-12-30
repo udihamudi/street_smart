@@ -80,6 +80,68 @@ function build(els){
   return out;
 }
 
+// one-way streets: which left or right turns would go against traffic?
+const ROADS='["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential)(_link)?$"]["name"]';
+const OW_QUERY=`[out:json][timeout:90];
+way(39.62,-75.82,39.79,-75.50)${ROADS}["oneway"~"^(yes|-1)$"]->.o;
+node(w.o)->.n;
+way(bn.n)${ROADS};
+out body geom;`;
+const flow=w=>{const o=w.tags.oneway;return o==="-1"?-1:(o==="yes"||w.tags.junction==="roundabout")?1:0};
+function oneWayRules(ways,known){
+  const at={},out=[],seen=new Set();
+  for(const w of ways)w.nodes.forEach((n,i)=>(at[n]=at[n]||[]).push({w,i}));
+  // every road piece leaving node n, and whether you may drive out or in along it
+  const arms=n=>(at[n]||[]).flatMap(({w,i})=>[-1,1].filter(s=>w.geometry[i+s]).map(s=>(
+    {w,i,s,dir:bearing(w.geometry[i],w.geometry[i+s]),out:flow(w)!==-s,in:flow(w)!==s})));
+  const side=(dir,h)=>{const r=((dir-h+540)%360)-180;return Math.abs(r)<45||Math.abs(r)>135?null:r<0?"left":"right"};
+  // walk back from node along the same street, up to 200 m
+  function approach(a){
+    let {w,i,s}=a,len=0; const path=[w.geometry[i]];
+    while(len<200){
+      if(!w.geometry[i+s]){
+        const name=w.tags.name,node=w.nodes[i],prev=path[path.length-2],here=path[path.length-1];
+        const next=arms(node).find(x=>x.w!==w&&x.w.tags.name===name&&x.in&&angle(x.dir,bearing(prev,here))<45);
+        if(!next)break;
+        ({w,i,s}=next);
+      }
+      i+=s; len+=dist(path[path.length-1],w.geometry[i]); path.push(w.geometry[i]);
+    }
+    return path;
+  }
+  for(const n in at){
+    const all=arms(+n);
+    for(const a of all.filter(x=>x.in)){
+      const h=(a.dir+180)%360,name=a.w.tags.name;
+      for(const turn of ["left","right"]){
+        const there=all.filter(x=>x.w.tags.name!==name&&side(x.dir,h)===turn);
+        if(!there.length||there.some(x=>x.out))continue;
+        const road=there[0].w.tags.name,spot=a.w.geometry[a.i];
+        // divided road: if the same street allows this turn just ahead, stay quiet
+        const twin=ways.some(w=>w.tags.name===road&&w.geometry.some((q,i)=>{
+          const d=dist(spot,q);
+          return d>1&&d<45&&angle(bearing(spot,q),h)<30&&arms(w.nodes[i]).some(x=>x.w.tags.name===road&&x.out&&side(x.dir,h)===turn);
+        }));
+        if(twin)continue;
+        const path=approach(a); if(path.length<2)continue;
+        const back=path.find(p=>dist(p,spot)>=25)||path[path.length-1],dir=bearing(back,spot);
+        const covered=known.some(t=>dist(t.at,spot)<25&&angle(t.dir,dir)<35&&(t.name===`No ${turn} turn`||/only$/.test(t.name)));
+        const id=`ow-${n}-${a.w.id}-${a.s}-${turn}`;
+        if(covered||seen.has(id))continue;
+        seen.add(id);
+        out.push({id,name:`One way, no ${turn} turn`,label:`${name} → ${road}`,at:spot,back,path,dir,warned:0});
+      }
+    }
+  }
+  return out;
+}
+async function overpass(q){
+  const res=await fetch("https://overpass-api.de/api/interpreter",{method:"POST",body:new URLSearchParams({data:q})});
+  if(!res.ok)throw new Error(res.status);
+  return (await res.json()).elements;
+}
+let oneWayNote="";
+
 async function load(){
   try{
     const res=await fetch("https://overpass-api.de/api/interpreter",{method:"POST",body:new URLSearchParams({data:QUERY})});
@@ -87,12 +149,17 @@ async function load(){
     const els=(await res.json()).elements;
     turns=build(els);
     if(!turns.length)throw new Error("empty");
+    try{
+      $("status").textContent="Loading one-way streets…";
+      const extra=oneWayRules((await overpass(OW_QUERY)).filter(e=>e.type==="way"),turns);
+      turns=turns.concat(extra); oneWayNote=` (${extra.length} from one-way streets)`;
+    }catch(e){oneWayNote=" (one-way streets failed to load, reload to retry)"}
     try{localStorage.setItem("turns",JSON.stringify(turns))}catch(e){}
   }catch(e){
     try{turns=JSON.parse(localStorage.getItem("turns"))||[]}catch(x){}
   }
   base=turns; applyFixes();
-  if(turns.length){$("status").textContent=turns.length+" turns loaded";$("start").disabled=false;}
+  if(turns.length){$("status").textContent=turns.length+" turns loaded"+oneWayNote;$("start").disabled=false;}
   else $("status").textContent="Couldn’t load turns. Check your connection and reload.";
 }
 
