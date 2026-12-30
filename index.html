@@ -13,10 +13,19 @@ body{font:18px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink);ma
 #sign.on{opacity:1}
 button{font:inherit;width:100%;padding:16px;margin-top:12px;border-radius:12px;border:2px solid var(--ink);background:none;color:var(--ink)}
 #start{background:var(--ink);color:var(--bg)}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+#sign{width:90px;height:90px;border-width:9px;font-size:44px}
+#sign::after{height:8px}
 </style>
 </head>
 <body>
 <div id="sign" aria-hidden="true">↰</div>
+<p id="last">No alert to rate yet</p>
+<div class="pair"><button id="good">✓ Correct</button><button id="bad">✗ Wrong</button></div>
+<p>Missed a sign?</p>
+<div class="pair"><button id="m0">No left turn</button><button id="m1">No right turn</button><button id="m2">No U-turn</button><button id="m3">No straight</button></div>
+<button id="copyMarks">Copy my marks</button>
+<p id="saved" role="status">0 marks saved</p>
 <p id="status" role="status">Loading turns…</p>
 <button id="start" disabled>Start driving</button>
 <button id="test">Test the voice</button>
@@ -138,9 +147,40 @@ function diagnose(here,c){
   note(`near ${Math.round(d)}m road-diff ${diff(t.dir)} ahead-diff ${diff(bearing(here,t.at))} speed ${(c.speed||0).toFixed(1)} acc ${Math.round(c.accuracy)} turn ${t.id}`);
 }
 
+// ratings and misses, kept on the phone until you copy them
+let marks=[],trail=[],lastAlert=null;
+try{marks=JSON.parse(localStorage.getItem("marks"))||[]}catch(e){}
+const spot=p=>p?`${p.lat.toFixed(6)},${p.lon.toFixed(6)}`:"no GPS";
+// newest fix at least "secs" seconds old, ignoring stale ones
+function fixAgo(secs){
+  const now=Date.now();
+  return [...trail].reverse().find(p=>now-p.time>=secs*1000&&now-p.time<(secs+15)*1000);
+}
+function save(text){
+  marks.push(`${new Date().toLocaleString()} | ${text}`);
+  try{localStorage.setItem("marks",JSON.stringify(marks))}catch(e){}
+  $("saved").textContent=`${marks.length} marks saved. Last: ${text.split(" | ")[0]}`;
+}
+function rate(word){
+  if(!lastAlert){$("saved").textContent="No new alert to rate";return}
+  save(`${word} | ${lastAlert}`); lastAlert=null; $("last").textContent="Rated";
+}
+function missed(type){
+  const now=fixAgo(0),before=fixAgo(5);
+  save(`MISSED ${type} | tapped at ${spot(now)} | 5s earlier ${spot(before)} | heading ${heading===null?"?":Math.round(heading)}`);
+}
+$("good").onclick=()=>rate("CORRECT");
+$("bad").onclick=()=>rate("WRONG");
+["No left turn","No right turn","No U-turn","No straight"].forEach((n,i)=>$("m"+i).onclick=()=>missed(n));
+$("copyMarks").onclick=async()=>{
+  try{await navigator.clipboard.writeText(marks.join("\n")||"no marks");$("saved").textContent=`Copied ${marks.length} marks`}
+  catch(e){$("saved").textContent="Couldn’t copy"}
+};
+
 function onPosition({coords:c}){
   const here={lat:c.latitude,lon:c.longitude},speed=c.speed||0;
   diagnose(here,c);
+  if(simNow===null){trail.push({...here,time:Date.now()});if(trail.length>60)trail.shift()}
   if(c.heading!=null&&!isNaN(c.heading)&&speed>1)heading=c.heading;
   else if(last&&dist(last,here)>8)heading=bearing(last,here);
   else if(last){return;}
@@ -151,8 +191,13 @@ function onPosition({coords:c}){
   const reach=Math.min(200,Math.max(80,speed*8)),now=simNow??Date.now();
   for(const t of turns){
     const d=dist(here,t.at);
-    if(d<reach && d<dist(prev,t.at) && now-t.warned>60000 && onRoad(t,here)){
-      t.warned=now; $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+t.id); speak(t.name); break;
+    if(d<reach && d<dist(prev,t.at) && now-t.warned>60000 && d>15 && angle(heading,bearing(here,t.at))<60 && onRoad(t,here)){
+      t.warned=now; $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+t.id); speak(t.name);
+      if(simNow===null){
+        lastAlert=`${t.name||"Turn restriction"} ${t.label||""} | turn ${t.id} at ${spot(t.at)} | warned at ${spot(here)}, ${Math.round(d)}m before`;
+        $("last").textContent=`Rate: ${t.name||"alert"}, ${t.label||t.id}`;
+      }
+      break;
     }
   }
 }
