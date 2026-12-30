@@ -128,7 +128,7 @@ function speak(name="No left turn"){
     u.onerror=e=>note("VOICE error "+e.error);
     speechSynthesis.speak(u);
   },350);
-  if(name==="No left turn")$("sign").classList.add("on");
+  if(name.includes("No left turn"))$("sign").classList.add("on");
   setTimeout(()=>$("sign").classList.remove("on"),5000);
 }
 
@@ -165,7 +165,7 @@ function save(text){
 function rate(word){
   if(!lastAlert){$("saved").textContent="No new alert to rate";return}
   save(`${word} | ${lastAlert}`); lastAlert=null;
-  addFix({kind:word==="WRONG"?"mute":"ok",id:lastId});
+  addFix({kind:word==="WRONG"?"mute":"ok",ids:lastIds});
   $("last").textContent=word==="WRONG"?"Muted. Undo to restore.":"Marked correct";
 }
 function missed(type){
@@ -179,16 +179,16 @@ $("undo").onclick=()=>{
   const f=fixes.pop();
   if(!f){$("saved").textContent="Nothing to undo";return}
   try{localStorage.setItem("fixes",JSON.stringify(fixes))}catch(e){}
-  applyFixes(); save(`UNDO ${f.kind} ${f.id??f.rule.name}`); $("last").textContent="Undone";
+  applyFixes(); save(`UNDO ${f.kind} ${f.ids??f.id??f.rule.name}`); $("last").textContent="Undone";
 };
 $("good").onclick=()=>rate("CORRECT");
 $("bad").onclick=()=>rate("WRONG");
 ["No left turn","No right turn","No U-turn","No straight"].forEach((n,i)=>$("m"+i).onclick=()=>missed(n));
 // corrections from your taps, layered on top of the map data
-let base=[],fixes=[],crumbs=[],lastId=null;
+let base=[],fixes=[],crumbs=[],lastIds=[];
 try{fixes=JSON.parse(localStorage.getItem("fixes"))||[]}catch(e){}
 function applyFixes(){
-  const muted=new Set(fixes.filter(f=>f.kind==="mute").map(f=>f.id));
+  const muted=new Set(fixes.filter(f=>f.kind==="mute").flatMap(f=>f.ids||[f.id]));
   const mine=fixes.filter(f=>f.kind==="add").map(f=>f.rule);
   turns=[...base,...mine].filter(t=>!muted.has(t.id));
 }
@@ -230,11 +230,17 @@ function onPosition({coords:c}){
   for(const t of turns){
     const d=dist(here,t.at);
     if(d<reach && d<dist(prev,t.at) && now-t.warned>60000 && d>15 && angle(heading,bearing(here,t.at))<60 && onRoad(t,here)){
-      t.warned=now; $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+t.id); speak(t.name);
+      const group=turns.filter(x=>x===t||(now-x.warned>60000&&dist(x.at,t.at)<60&&angle(x.dir,t.dir)<35));
+      group.forEach(x=>x.warned=now);
+      const names=[...new Set(group.map(x=>x.name||"Turn restriction"))].join(", ");
+      const roads=[...new Set(group.map(x=>x.label||x.id))].join("; ");
+      $("count").textContent="Alerts: "+(++alerts); note("WARN "+alerts+" turn "+group.map(x=>x.id).join(" "));
+      speak(names);
       if(simNow===null){
-        lastAlert=`${t.name||"Turn restriction"} ${t.label||""} | turn ${t.id} at ${spot(t.at)} | warned at ${spot(here)}, ${Math.round(d)}m before`;
-        lastId=t.id; save(`ALERT | ${lastAlert}`);
-        $("last").textContent=`Rate: ${t.name||"alert"}, ${t.label||t.id}`;
+        lastIds=group.map(x=>x.id);
+        lastAlert=`${names} ${roads} | turn ${lastIds.join(" ")} at ${spot(t.at)} | warned at ${spot(here)}, ${Math.round(d)}m before`;
+        save(`ALERT | ${lastAlert}`);
+        $("last").textContent=`Rate: ${names}, ${roads}`;
       }
       break;
     }
@@ -290,10 +296,15 @@ $("sim").onclick=async()=>{
     ride.forEach((p,i)=>{
       simNow=start+i*1000;
       onPosition({coords:{latitude:p.lat,longitude:p.lon,speed:11,heading:p.dir,accuracy:8}});
-      for(const t of turns)if(t.warned===simNow){ seen.add(t); lines.push(`${clock(simNow)}  ALERT ${alerts}: ${(t.name||"Turn restriction").toUpperCase()}, ${t.label||t.id}`); }
+      const g=turns.filter(t=>t.warned===simNow);
+      if(g.length){ g.forEach(t=>seen.add(t)); lines.push(`${clock(simNow)}  ALERT ${alerts}: ${[...new Set(g.map(t=>(t.name||"Turn restriction").toUpperCase()))].join(" + ")}, ${[...new Set(g.map(t=>t.label||t.id))].join("; ")}`); }
     });
     muted=false; simNow=null;
-    for(const t of passed)if(!seen.has(t))lines.push(`MISSED: ${t.name||""}, ${t.label||t.id}`);
+    for(const t of passed)if(!seen.has(t)){
+      heading=null;
+      const fit=ride.some(p=>{const d=dist(p,t.at);heading=p.dir;return d>15&&d<88&&angle(p.dir,bearing(p,t.at))<60&&onRoad(t,p)});
+      lines.push(`MISSED: ${t.name||""}, ${t.label||t.id} (turn ${t.id}: ${fit?"my logic skipped it":"route never lined up with its approach road"})`);
+    }
     $("report").textContent=[`${clock(start)}  Ride started`,...lines,`${clock(start+ride.length*1000)}  Ride done`].join("\n");
     $("status").textContent=`${alerts} alerts`;
     last=null; heading=null; turns.forEach(t=>t.warned=0);
